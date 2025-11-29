@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>刮刮乐小游戏</title>
+    <link rel="stylesheet" href="styles.css">
+    <meta name="description" content="纯前端刮刮乐小游戏，16 张卡片，支持触摸和鼠标。">
+    <script>
+        // 轻量防抖工具
+        function throttle(fn, wait) {
+            let last = 0;
+            return function(...args) {
+                const now = Date.now();
+                if (now - last >= wait) {
+                    last = now;
+                    fn.apply(this, args);
+                }
+            }
+        }
+    </script>
+    <!-- SheetJS for Excel/CSV import -->
+    <script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+    <div class="page">
+        <aside class="side left" aria-hidden="true">
+            <!-- 左侧列表已移除 -->
+        </aside>
+
+        <section class="center">
+                    <header class="topbar">
+                        <div class="title">幸运刮刮乐</div>
+                        <div class="controls">
+                            <button id="shuffleBtn" class="btn">重新洗牌</button>
+                            <button id="resetBtn" class="btn ghost">重置涂层</button>
+                            <button id="editPrizesBtn" class="btn ghost" title="手动编辑或导入 Excel/CSV">编辑奖项</button>
+                        </div>
+                    </header>
+
+            <main class="stage">
+                <!-- 大展示区：现在容纳卡片网格 -->
+                <div id="big-stage" class="big-stage" aria-hidden="true">
+                    <!-- 使用 <img> 保证图片按比例完整展示 (object-fit:contain) -->
+                    <img id="stage-bg" class="stage-bg" src="images/47d41488216b7fc9809e01fe09f096de.jpg" alt="背景图" aria-hidden="true">
+                    <div class="container" id="game-container" aria-live="polite"></div>
+                </div>
+            </main>
+
+            <!-- Prize editor modal -->
+            <div id="prize-modal" class="modal" aria-hidden="true">
+                <div class="modal-dialog">
+                    <h2>编辑奖项</h2>
+                    <p>每行一个奖项；推荐使用 Excel (.xlsx) 模板导入（第一列将被读取）。</p>
+                    <textarea id="prize-text" placeholder="在此处每行输入一个奖项" rows="8"></textarea>
+                    <div style="margin-top:8px;margin-bottom:6px;display:flex;gap:8px;align-items:center">
+                        <button id="download-xlsx" class="btn">下载 Excel 模板 (.xlsx)</button>
+                        <small style="color:#666;margin-left:8px">或把已有 Excel 文件拖入选择框导入（首列为奖项）</small>
+                    </div>
+                    <div class="modal-row">
+                        <input id="prize-file" type="file" accept=".xlsx,.xls" />
+                        <button id="import-file" class="btn">导入并应用</button>
+                    </div>
+                    <div class="modal-actions">
+                        <button id="apply-prizes" class="btn">应用</button>
+                        <button id="close-prize-modal" class="btn ghost">取消</button>
+                    </div>
+                </div>
+            </div>
+
+            <footer class="footer">双击任意卡片以重新涂层 · 支持触摸与鼠标</footer>
+        </section>
+
+        <aside class="side right" aria-hidden="true">
+            <!-- 右侧“最近中奖/统计”已移除 -->
+        </aside>
+    </div>
+
+    <canvas id="fx-canvas" class="fx-canvas" aria-hidden="true"></canvas>
+
+    <script>
+        const container = document.getElementById('game-container');
+        const shuffleBtn = document.getElementById('shuffleBtn');
+        const resetBtn = document.getElementById('resetBtn');
+
+        // 默认奖项（可由用户编辑或导入）
+        let prizes = [
+            "一等奖", "二等奖", "三等奖", "谢谢惠顾",
+            "谢谢惠顾", "谢谢惠顾", "5元现金", "10元现金",
+            "谢谢惠顾", "谢谢惠顾", "2元现金", "谢谢惠顾",
+            "100元大奖", "谢谢惠顾", "谢谢惠顾", "再来一张"
+        ];
+
+        function setPrizes(newList) {
+            prizes = newList.slice();
+            initGame();
+        }
+
+        function shuffle(array) {
+            for (let i = array.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [array[i], array[j]] = [array[j], array[i]];
+            }
+            return array;
+        }
+
+        // WebAudio 简单提示音
+        function playTone(freq = 440, duration = 0.12) {
+            try {
+                const ctx = new (window.AudioContext || window.webkitAudioContext)();
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.type = 'sine';
+                osc.frequency.value = freq;
+                gain.gain.value = 0.08;
+                osc.start();
+                setTimeout(() => { osc.stop(); ctx.close(); }, duration * 1000);
+            } catch (e) {
+                // 浏览器不支持或被禁用
+            }
+        }
+
+        /* ---------- 粒子系统 (全局, 绘制在 fx-canvas) ---------- */
+        const fxCanvas = document.getElementById('fx-canvas');
+        const fxCtx = fxCanvas.getContext('2d');
+        let particles = [];
+
+        function resizeFxCanvas() {
+            const dpr = window.devicePixelRatio || 1;
+            fxCanvas.width = Math.round(window.innerWidth * dpr);
+            fxCanvas.height = Math.round(window.innerHeight * dpr);
+            fxCanvas.style.width = window.innerWidth + 'px';
+            fxCanvas.style.height = window.innerHeight + 'px';
+            fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        window.addEventListener('resize', resizeFxCanvas);
+        resizeFxCanvas();
+
+        function spawnParticles(x, y, color = '#ffcdcb', count = 24) {
+            for (let i = 0; i < count; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const speed = 2 + Math.random() * 6;
+                particles.push({
+                    x, y,
+                    vx: Math.cos(angle) * speed,
+                    vy: Math.sin(angle) * speed - 1.2,
+                    size: 4 + Math.random() * 6,
+                    life: 60 + Math.random() * 40,
+                    ttl: 60 + Math.random() * 40,
+                    color
+                });
+            }
+        }
+
+        function updateParticles() {
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.vy += 0.12; // gravity
+                p.x += p.vx;
+                p.y += p.vy;
+                p.life -= 1;
+                if (p.life <= 0) particles.splice(i, 1);
+            }
+        }
+
+        function drawParticles() {
+            fxCtx.clearRect(0, 0, fxCanvas.width, fxCanvas.height);
+            for (const p of particles) {
+                fxCtx.beginPath();
+                fxCtx.fillStyle = p.color;
+                fxCtx.globalAlpha = Math.max(0, p.life / p.ttl);
+                fxCtx.moveTo(p.x, p.y);
+                fxCtx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+                fxCtx.fill();
+            }
+            fxCtx.globalAlpha = 1;
+        }
+
+        function fxLoop() {
+            updateParticles();
+            drawParticles();
+            requestAnimationFrame(fxLoop);
+        }
+        requestAnimationFrame(fxLoop);
+
+        function initGame() {
+            container.innerHTML = '';
+            const shuffled = shuffle([...prizes]);
+            shuffled.forEach(text => createScratchCard(text));
+            // reset opened stat
+            const stat = document.getElementById('stat-opened');
+            if (stat) stat.textContent = '0';
+        }
+
+        function createScratchCard(text) {
+            const card = document.createElement('div');
+            card.className = 'card';
+
+            const prizeDiv = document.createElement('div');
+            prizeDiv.className = 'prize';
+            if (text.includes('谢谢')) prizeDiv.classList.add('lose');
+            prizeDiv.textContent = text;
+            card.appendChild(prizeDiv);
+
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            card.appendChild(canvas);
+
+            // Resize canvas to container size
+            function resizeCanvas() {
+                const rect = card.getBoundingClientRect();
+                const dpr = window.devicePixelRatio || 1;
+                canvas.width = Math.round(rect.width * dpr);
+                canvas.height = Math.round(rect.height * dpr);
+                canvas.style.width = rect.width + 'px';
+                canvas.style.height = rect.height + 'px';
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                drawOverlay();
+            }
+
+            function drawOverlay() {
+                ctx.globalCompositeOperation = 'source-over';
+                // gradient metal look
+                const g = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+                g.addColorStop(0, '#d7dde3');
+                g.addColorStop(1, '#bfc8cf');
+                ctx.fillStyle = g;
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+                // text
+                ctx.fillStyle = '#5b6972';
+                ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('刮开有奖', canvas.width / 2 / (window.devicePixelRatio || 1), canvas.height / 2 / (window.devicePixelRatio || 1));
+            }
+
+            // Scratch logic
+            let drawing = false;
+            const brush = 14;
+
+            function scratch(x, y) {
+                ctx.globalCompositeOperation = 'destination-out';
+                ctx.beginPath();
+                ctx.arc(x, y, brush, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            function getPos(e) {
+                const rect = canvas.getBoundingClientRect();
+                let clientX = (e.touches ? e.touches[0].clientX : e.clientX);
+                let clientY = (e.touches ? e.touches[0].clientY : e.clientY);
+                return { x: clientX - rect.left, y: clientY - rect.top };
+            }
+
+            canvas.addEventListener('mousedown', (e) => { drawing = true; const p = getPos(e); scratch(p.x, p.y); });
+            window.addEventListener('mousemove', throttle((e) => { if (drawing) { const p = getPos(e); scratch(p.x, p.y); } }, 8));
+            window.addEventListener('mouseup', () => drawing = false);
+
+            canvas.addEventListener('touchstart', (e) => { drawing = true; const p = getPos(e); scratch(p.x, p.y); e.preventDefault(); });
+            canvas.addEventListener('touchmove', throttle((e) => { if (drawing) { const p = getPos(e); scratch(p.x, p.y); e.preventDefault(); } }, 8));
+            canvas.addEventListener('touchend', () => drawing = false);
+
+            // 双击重新涂层
+            card.addEventListener('dblclick', () => {
+                drawOverlay();
+                canvas.style.opacity = '1';
+                // 移除已揭开标记，允许再次刮开（如果用户想重试）
+                card.classList.remove('revealed');
+                prizeDiv.classList.remove('win');
+            });
+
+            // 检测刮开完成度（抽样）
+            let checking = false;
+            function checkCleared() {
+                if (checking) return;
+                checking = true;
+                requestAnimationFrame(() => {
+                    try {
+                        const w = canvas.width, h = canvas.height;
+                        const img = ctx.getImageData(0, 0, w, h).data;
+                        let transparent = 0, total = 0;
+                        // sample every 4th pixel for speed
+                        for (let i = 3; i < img.length; i += 4 * 8) {
+                            total++; if (img[i] === 0) transparent++;
+                        }
+                        const pct = (transparent / total) * 100;
+                        if (pct > 50) {
+                            // 如果已标记为已揭开，则不再重复触发
+                            if (card.classList.contains('revealed')) {
+                                checking = false;
+                                return;
+                            }
+                            // 标记为已揭开
+                            card.classList.add('revealed');
+                            // reveal
+                            canvas.style.transition = 'opacity 600ms ease';
+                            canvas.style.opacity = '0';
+                            // 音效与动效
+                            const rect = prizeDiv.getBoundingClientRect();
+                            const cx = rect.left + rect.width / 2;
+                            const cy = rect.top + rect.height / 2;
+                            if (!prizeDiv.classList.contains('lose')) {
+                                playTone(880, 0.18);
+                                prizeDiv.classList.add('win');
+                                spawnParticles(cx, cy, '#ffd166', 36);
+                                spawnParticles(cx, cy, '#ff6b6b', 18);
+                            } else {
+                                playTone(220, 0.08);
+                                spawnParticles(cx, cy, '#9aa6b2', 12);
+                            }
+                            // 更新已刮开统计
+                            const stat = document.getElementById('stat-opened');
+                            if (stat) {
+                                const count = document.querySelectorAll('.card.revealed').length;
+                                stat.textContent = count;
+                            }
+                        }
+                    } catch (e) {
+                        // getImageData 可能因跨域或安全限制失败
+                    }
+                    checking = false;
+                });
+            }
+
+            // 定期检查（鼠标/触摸结束后也会检查）
+            const throttledCheck = throttle(checkCleared, 300);
+            canvas.addEventListener('mouseup', throttledCheck);
+            canvas.addEventListener('touchend', throttledCheck);
+            canvas.addEventListener('mousemove', throttledCheck);
+            canvas.addEventListener('touchmove', throttledCheck);
+
+            // 当第一次添加到页面后设置大小并绘制涂层
+            const ro = new ResizeObserver(resizeCanvas);
+            ro.observe(card);
+
+            container.appendChild(card);
+        }
+
+        // Controls
+        shuffleBtn.addEventListener('click', () => { initGame(); playTone(520, 0.06); });
+        resetBtn.addEventListener('click', () => { // 重新绘制所有涂层
+            document.querySelectorAll('.card').forEach(c => {
+                const canv = c.querySelector('canvas');
+                if (canv) {
+                    const ctx = canv.getContext('2d');
+                    ctx.clearRect(0,0,canv.width,canv.height);
+                    const prize = c.querySelector('.prize');
+                    if (prize) prize.classList.remove('win');
+                    // 移除已揭开标记
+                    c.classList.remove('revealed');
+                    const dpr = window.devicePixelRatio||1;
+                    ctx.setTransform(dpr,0,0,dpr,0,0);
+                    const g = ctx.createLinearGradient(0, 0, canv.width, canv.height);
+                    g.addColorStop(0, '#d7dde3');
+                    g.addColorStop(1, '#bfc8cf');
+                    ctx.fillStyle = g;
+                    ctx.fillRect(0, 0, canv.width, canv.height);
+                    ctx.fillStyle = '#5b6972';
+                    ctx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText('刮开有奖', canv.width / 2 / (window.devicePixelRatio||1), canv.height / 2 / (window.devicePixelRatio||1));
+                    canv.style.opacity = '1';
+                }
+            });
+            playTone(300,0.05);
+        });
+
+        // Prize editor modal behavior
+        const editPrizesBtn = document.getElementById('editPrizesBtn');
+        const prizeModal = document.getElementById('prize-modal');
+        const closePrizeModal = document.getElementById('close-prize-modal');
+        const applyPrizesBtn = document.getElementById('apply-prizes');
+        const importFileBtn = document.getElementById('import-file');
+        const prizeText = document.getElementById('prize-text');
+        const prizeFile = document.getElementById('prize-file');
+
+        function openPrizeModal() {
+            // fill textarea with current prizes
+            prizeText.value = prizes.join('\n');
+            prizeModal.setAttribute('aria-hidden', 'false');
+        }
+        function closePrize() {
+            prizeModal.setAttribute('aria-hidden', 'true');
+        }
+        editPrizesBtn.addEventListener('click', openPrizeModal);
+        closePrizeModal.addEventListener('click', closePrize);
+
+        applyPrizesBtn.addEventListener('click', () => {
+            const lines = prizeText.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            if (lines.length === 0) {
+                alert('请输入至少一个奖项');
+                return;
+            }
+            setPrizes(lines);
+            closePrize();
+        });
+
+        // 导入文件（使用 SheetJS）
+        importFileBtn.addEventListener('click', () => {
+            const f = prizeFile.files && prizeFile.files[0];
+            if (!f) { alert('请选择一个文件 (.xlsx/.xls/.csv)'); return; }
+            const reader = new FileReader();
+            reader.onload = function(e) {
+                const data = e.target.result;
+                let workbook;
+                try {
+                    // 支持二进制/arraybuffer
+                    workbook = XLSX.read(data, {type: 'array'});
+                } catch (err) {
+                    try { workbook = XLSX.read(data, {type: 'binary'}); } catch(e2) { alert('无法读取文件'); return; }
+                }
+                const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+                const rows = XLSX.utils.sheet_to_json(firstSheet, {header:1});
+                const list = [];
+                for (const r of rows) {
+                    if (!r) continue;
+                    const v = r[0];
+                    if (v != null) {
+                        const s = String(v).trim(); if (s) list.push(s);
+                    }
+                }
+                if (list.length === 0) { alert('未在表格中找到有效数据（请把奖项放在第一列）'); return; }
+                setPrizes(list);
+                closePrize();
+            };
+            // 以 arrayBuffer 读取
+            reader.readAsArrayBuffer(f);
+        });
+
+        // 生成并下载 Excel 模板（使用 SheetJS）
+        const downloadXlsxBtn = document.getElementById('download-xlsx');
+        downloadXlsxBtn.addEventListener('click', () => {
+            // 使用当前 prizes 或默认样例生成第一列
+            const wb = XLSX.utils.book_new();
+            const aoa = prizes.map(p => [p]);
+            const ws = XLSX.utils.aoa_to_sheet(aoa);
+            XLSX.utils.book_append_sheet(wb, ws, '模板');
+            XLSX.writeFile(wb, 'prizes-template.xlsx');
+        });
+
+        // 初始化
+        initGame();
+    </script>
+</body>
+</html>
